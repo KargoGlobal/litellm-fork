@@ -127,7 +127,7 @@ crash.*.log
 .vscode
 .pin_list.txt
 
-# pytest coverage data
 .coverage
 
 ui/litellm-dashboard/out/
+.ai-compass.conf

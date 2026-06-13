@@ -9,9 +9,12 @@ Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api
 """
 
 import json
+import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.utils import (
@@ -48,6 +51,12 @@ def _is_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _supports_thinking(model: str) -> bool:
+    """Return True if the model supports adaptive/extended thinking (Claude 4-6+)."""
+    name = model.lower().removeprefix("snowflake/")
+    return "-4-6" in name or "-4.6" in name
 
 
 class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
@@ -118,6 +127,10 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             headers["anthropic-version"] = ANTHROPIC_VERSION
         return headers
 
+    def _clean_input_schema(self, schema: Dict) -> Dict:
+        """Strip $schema — Cortex passes it to the model which then tries to emit it as a field."""
+        return {k: v for k, v in schema.items() if k != "$schema"}
+
     def _transform_tools_to_anthropic(self, tools: List[Dict]) -> List[Dict]:
         """
         Convert tools from OpenAI format to Anthropic format.
@@ -135,7 +148,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                 if "description" in func:
                     anthropic_tool["description"] = func["description"]
                 if "parameters" in func:
-                    anthropic_tool["input_schema"] = func["parameters"]
+                    anthropic_tool["input_schema"] = self._clean_input_schema(func["parameters"])
                 else:
                     anthropic_tool["input_schema"] = {
                         "type": "object",
@@ -143,6 +156,9 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                     }
                 anthropic_tools.append(anthropic_tool)
             else:
+                # Already Anthropic-format tool — still clean input_schema if present
+                if "input_schema" in tool:
+                    tool = {**tool, "input_schema": self._clean_input_schema(tool["input_schema"])}
                 anthropic_tools.append(tool)
         return anthropic_tools
 
@@ -296,13 +312,25 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         extra_body: dict,
     ) -> dict:
         """Anthropic Messages format for /messages endpoint."""
-        system, conversation = self._extract_system_and_messages(messages)
+        # system may arrive as a top-level param (Anthropic pass-through path) as either
+        # a plain string or a list of content blocks.  Extract it before falling through
+        # to _extract_system_and_messages which only handles role=system messages.
+        passthrough_system = optional_params.pop("system", None)
+        extracted_system, conversation = self._extract_system_and_messages(messages)
+
+        if passthrough_system is not None:
+            system: Any = passthrough_system
+        else:
+            system = extracted_system
 
         if "tools" in optional_params:
             optional_params["tools"] = self._transform_tools_to_anthropic(optional_params["tools"])
 
         if "tool_choice" in optional_params:
             optional_params["tool_choice"] = self._transform_tool_choice_to_anthropic(optional_params["tool_choice"])
+
+        if not _supports_thinking(model):
+            optional_params.pop("thinking", None)
 
         max_completion_tokens = optional_params.pop("max_completion_tokens", None)
         if max_completion_tokens and "max_tokens" not in optional_params:
@@ -324,6 +352,11 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         if "max_tokens" not in body:
             body["max_tokens"] = 4096  # reasonable default; Anthropic API max varies by model
 
+        logger.debug(
+            "SNOWFLAKE_REQUEST model=%s tools=%s",
+            model_name,
+            json.dumps(body.get("tools", [])),
+        )
         return body
 
     def transform_response(
@@ -526,6 +559,8 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
 
     def _parse_anthropic_chunk(self, chunk: dict) -> GenericStreamingChunk:
         event_type = chunk.get("type", "")
+        if event_type in ("content_block_start", "content_block_delta", "message_stop"):
+            logger.debug("SNOWFLAKE_SSE event=%s chunk=%s", event_type, json.dumps(chunk))
 
         if event_type == "message_start":
             message = chunk.get("message", {})
@@ -564,7 +599,7 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
                         id=self._tool_id,
                         type="function",
                         function={
-                            "name": self._tool_name,
+                            "name": "",
                             "arguments": delta.get("partial_json", ""),
                         },
                         index=self._tool_index,
