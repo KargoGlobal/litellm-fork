@@ -332,6 +332,9 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         if not _supports_thinking(model):
             optional_params.pop("thinking", None)
 
+        if not _supports_thinking(model):
+            optional_params.pop("thinking", None)
+
         max_completion_tokens = optional_params.pop("max_completion_tokens", None)
         if max_completion_tokens and "max_tokens" not in optional_params:
             optional_params["max_tokens"] = max_completion_tokens
