@@ -1,0 +1,16 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-push:
+    runs-on:
+      - self-hosted
+      - x64
+    steps:
+      - name: build and push
+        uses: KargoGlobal/action-deploy@f6dc6dabced7496f7c88163a58b646d8cc65d842
+        with:
+          image-name: 274199647570.dkr.ecr.us-east-1.amazonaws.com/brain
+          image-tag: janus-litellm-${{ github.sha }}
