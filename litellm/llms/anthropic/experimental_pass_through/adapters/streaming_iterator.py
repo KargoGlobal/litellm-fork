@@ -800,8 +800,6 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         async for chunk in self:
             if isinstance(chunk, dict):
                 event_type: str = str(chunk.get("type", "message"))
-                if event_type in ("content_block_start", "content_block_delta", "content_block_stop"):
-                    _logger.debug("JANUS_SSE provider=%s event=%s data=%s", self.model, event_type, json.dumps(chunk))
                 payload = f"event: {event_type}\ndata: {json.dumps(chunk)}\n\n"
                 yield payload.encode()
             else:

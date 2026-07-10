@@ -355,11 +355,6 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         if "max_tokens" not in body:
             body["max_tokens"] = 4096  # reasonable default; Anthropic API max varies by model
 
-        logger.debug(
-            "SNOWFLAKE_REQUEST model=%s tools=%s",
-            model_name,
-            json.dumps(body.get("tools", [])),
-        )
         return body
 
     def transform_response(
@@ -562,8 +557,6 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
 
     def _parse_anthropic_chunk(self, chunk: dict) -> GenericStreamingChunk:
         event_type = chunk.get("type", "")
-        if event_type in ("content_block_start", "content_block_delta", "message_stop"):
-            logger.debug("SNOWFLAKE_SSE event=%s chunk=%s", event_type, json.dumps(chunk))
 
         if event_type == "message_start":
             message = chunk.get("message", {})
