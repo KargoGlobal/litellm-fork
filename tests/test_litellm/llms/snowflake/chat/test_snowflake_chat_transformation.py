@@ -318,6 +318,198 @@ class TestSnowflakeToolTransformation:
         assert "max_tokens" in supported_params
 
 
+class TestSnowflakeCacheControlNormalization:
+    """
+    Cortex's Messages API only supports cache_control: {"type": "ephemeral"}
+    with a fixed 5-minute TTL — no `ttl` override field. Clients built against
+    Anthropic's native API (e.g. Claude Code) send an extra `ttl` key, which
+    must be stripped before forwarding to Cortex or the cache_control block is
+    silently ignored.
+    """
+
+    def test_system_cache_control_ttl_is_stripped(self):
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a helpful assistant.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {"role": "user", "content": "hi"},
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["system"] == [
+            {
+                "type": "text",
+                "text": "You are a helpful assistant.",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+
+    def test_passthrough_system_cache_control_ttl_is_stripped(self):
+        """system passed as a top-level optional_param (native Anthropic passthrough path)."""
+        config = SnowflakeConfig()
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={
+                "max_tokens": 100,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "Big system prompt",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert "ttl" not in body["system"][0]["cache_control"]
+
+    def test_message_content_block_cache_control_ttl_is_stripped(self):
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "hi",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        cache_control = body["messages"][0]["content"][0]["cache_control"]
+        assert cache_control == {"type": "ephemeral"}
+
+    def test_no_cache_control_is_a_noop(self):
+        """Requests without cache_control transform exactly as before."""
+        config = SnowflakeConfig()
+
+        messages = [
+            {"role": "system", "content": "hi"},
+            {"role": "user", "content": "the capital of France"},
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["system"] == [{"type": "text", "text": "hi"}]
+        assert body["messages"] == [{"role": "user", "content": "the capital of France"}]
+
+    def test_tool_schema_field_named_cache_control_is_untouched(self):
+        """
+        Normalization must not recurse into tool input_schema — a tool
+        parameter that happens to be named `cache_control` (e.g. exposing a
+        cache_control knob as part of its own JSON Schema) must keep its
+        description/enum/nested properties intact.
+        """
+        config = SnowflakeConfig()
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "configure_cache",
+                    "description": "Configure caching behavior",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cache_control": {
+                                "type": "object",
+                                "description": "Arbitrary caller-supplied cache settings",
+                                "properties": {
+                                    "type": {"type": "string", "enum": ["ephemeral", "none"]},
+                                    "ttl": {"type": "string"},
+                                },
+                            }
+                        },
+                        "required": ["cache_control"],
+                    },
+                },
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={"max_tokens": 100, "tools": tools},
+            litellm_params={},
+            headers={},
+        )
+
+        schema_param = body["tools"][0]["input_schema"]["properties"]["cache_control"]
+        assert schema_param["description"] == "Arbitrary caller-supplied cache settings"
+        assert schema_param["properties"]["type"]["enum"] == ["ephemeral", "none"]
+        assert "ttl" in schema_param["properties"]
+
+    def test_extra_body_messages_override_is_still_normalized(self):
+        """
+        extra_body is merged into `body` after `messages` is set from the
+        transformed conversation — an extra_body override of `messages` must
+        not bypass cache_control sanitization.
+        """
+        config = SnowflakeConfig()
+
+        override_messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "overridden",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=[{"role": "user", "content": "original"}],
+            optional_params={"max_tokens": 100, "extra_body": {"messages": override_messages}},
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["messages"][0]["content"][0]["text"] == "overridden"
+        assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
 class TestSnowFlakeCompletion:
     model_name = "mistral"
 
