@@ -59,7 +59,7 @@ def _supports_thinking(model: str) -> bool:
     return "-4-6" in name or "-4.6" in name
 
 
-def _normalize_cache_control(obj: Any) -> Any:
+def _strip_ttl_from_cache_control(block: Dict) -> Dict:
     """
     Cortex's Messages API only supports cache_control: {"type": "ephemeral"}
     with a fixed 5-minute TTL — there is no `ttl` override field like
@@ -68,15 +68,42 @@ def _normalize_cache_control(obj: Any) -> Any:
     that extra field to Cortex causes the block to be silently ignored,
     defeating caching on every request.
 
+    Only rewrites a block's own top-level `cache_control` field — does not
+    recurse into the rest of the block, so unrelated nested data (e.g. a tool
+    parameter literally named `cache_control` inside `input_schema`) is left
+    untouched.
+
     Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-llm-rest-api#prompt-caching
     """
-    if isinstance(obj, dict):
-        if "cache_control" in obj and isinstance(obj["cache_control"], dict):
-            obj = {**obj, "cache_control": {"type": obj["cache_control"].get("type", "ephemeral")}}
-        return {k: _normalize_cache_control(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_normalize_cache_control(v) for v in obj]
-    return obj
+    cache_control = block.get("cache_control")
+    if not isinstance(cache_control, dict):
+        return block
+    return {**block, "cache_control": {"type": cache_control.get("type", "ephemeral")}}
+
+
+def _normalize_content_blocks(blocks: Any) -> Any:
+    """Apply _strip_ttl_from_cache_control to each block in a content-block list."""
+    if not isinstance(blocks, list):
+        return blocks
+    return [_strip_ttl_from_cache_control(b) if isinstance(b, dict) else b for b in blocks]
+
+
+def _normalize_messages_cache_control(messages: List[Dict]) -> List[Dict]:
+    """Normalize cache_control on each message's content blocks, leaving tool_use/tool_result inputs untouched."""
+    normalized = []
+    for msg in messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            msg = {**msg, "content": _normalize_content_blocks(content)}
+        normalized.append(msg)
+    return normalized
+
+
+def _normalize_tools_cache_control(tools: Any) -> Any:
+    """Normalize a tool's own top-level cache_control breakpoint without descending into input_schema."""
+    if not isinstance(tools, list):
+        return tools
+    return [_strip_ttl_from_cache_control(t) if isinstance(t, dict) else t for t in tools]
 
 
 class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
@@ -373,17 +400,22 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         body: Dict[str, Any] = {
             "model": model_name,
-            "messages": _normalize_cache_control(conversation),
+            "messages": conversation,
             "stream": stream,
             **optional_params,
             **extra_body,
         }
 
+        # Normalize after optional_params/extra_body are merged in, so an
+        # extra_body override of "messages" can't bypass sanitization and
+        # reintroduce an unsupported cache_control.ttl.
+        body["messages"] = _normalize_messages_cache_control(body["messages"])
+
         if system is not None:
-            body["system"] = _normalize_cache_control(system)
+            body["system"] = _normalize_content_blocks(system) if isinstance(system, list) else system
 
         if "tools" in body:
-            body["tools"] = _normalize_cache_control(body["tools"])
+            body["tools"] = _normalize_tools_cache_control(body["tools"])
 
         if "max_tokens" not in body:
             body["max_tokens"] = 4096  # reasonable default; Anthropic API max varies by model
