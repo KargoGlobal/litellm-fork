@@ -318,6 +318,120 @@ class TestSnowflakeToolTransformation:
         assert "max_tokens" in supported_params
 
 
+class TestSnowflakeCacheControlNormalization:
+    """
+    Cortex's Messages API only supports cache_control: {"type": "ephemeral"}
+    with a fixed 5-minute TTL — no `ttl` override field. Clients built against
+    Anthropic's native API (e.g. Claude Code) send an extra `ttl` key, which
+    must be stripped before forwarding to Cortex or the cache_control block is
+    silently ignored.
+    """
+
+    def test_system_cache_control_ttl_is_stripped(self):
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are a helpful assistant.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            {"role": "user", "content": "hi"},
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["system"] == [
+            {
+                "type": "text",
+                "text": "You are a helpful assistant.",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+
+    def test_passthrough_system_cache_control_ttl_is_stripped(self):
+        """system passed as a top-level optional_param (native Anthropic passthrough path)."""
+        config = SnowflakeConfig()
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={
+                "max_tokens": 100,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "Big system prompt",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            },
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert "ttl" not in body["system"][0]["cache_control"]
+
+    def test_message_content_block_cache_control_ttl_is_stripped(self):
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "hi",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        cache_control = body["messages"][0]["content"][0]["cache_control"]
+        assert cache_control == {"type": "ephemeral"}
+
+    def test_no_cache_control_is_a_noop(self):
+        """Requests without cache_control transform exactly as before."""
+        config = SnowflakeConfig()
+
+        messages = [
+            {"role": "system", "content": "hi"},
+            {"role": "user", "content": "the capital of France"},
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["system"] == [{"type": "text", "text": "hi"}]
+        assert body["messages"] == [{"role": "user", "content": "the capital of France"}]
+
+
 class TestSnowFlakeCompletion:
     model_name = "mistral"
 

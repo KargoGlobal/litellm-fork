@@ -10,7 +10,7 @@ Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api
 
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import httpx
 
@@ -57,6 +57,26 @@ def _supports_thinking(model: str) -> bool:
     """Return True if the model supports adaptive/extended thinking (Claude 4-6+)."""
     name = model.lower().removeprefix("snowflake/")
     return "-4-6" in name or "-4.6" in name
+
+
+def _normalize_cache_control(obj: Any) -> Any:
+    """
+    Cortex's Messages API only supports cache_control: {"type": "ephemeral"}
+    with a fixed 5-minute TTL — there is no `ttl` override field like
+    Anthropic's native API. Clients built against the native API (e.g. Claude
+    Code) send cache_control: {"type": "ephemeral", "ttl": "1h"}; forwarding
+    that extra field to Cortex causes the block to be silently ignored,
+    defeating caching on every request.
+
+    Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-llm-rest-api#prompt-caching
+    """
+    if isinstance(obj, dict):
+        if "cache_control" in obj and isinstance(obj["cache_control"], dict):
+            obj = {**obj, "cache_control": {"type": obj["cache_control"].get("type", "ephemeral")}}
+        return {k: _normalize_cache_control(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_normalize_cache_control(v) for v in obj]
+    return obj
 
 
 class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
@@ -162,15 +182,19 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                 anthropic_tools.append(tool)
         return anthropic_tools
 
-    def _extract_system_and_messages(self, messages: List[AllMessageValues]) -> tuple[Optional[str], List[Dict]]:
+    def _extract_system_and_messages(
+        self, messages: List[AllMessageValues]
+    ) -> tuple[Optional[Union[str, List[Dict]]], List[Dict]]:
         """
         Split messages into system prompt and conversation turns for Anthropic format.
 
-        - system messages → collected and joined (preserves guardrail prompts)
+        - system messages → collected as content blocks (preserves guardrail prompts
+          and cache_control breakpoints, normalized for Cortex — see
+          _normalize_cache_control)
         - assistant messages with tool_calls → tool_use content blocks
         - tool role messages → user role with tool_result content blocks
         """
-        system_parts: List[str] = []
+        system_blocks: List[Dict] = []
         conversation: List[Dict] = []
 
         for msg in messages:
@@ -183,9 +207,15 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
             if role == "system":
                 if isinstance(content, str) and content:
-                    system_parts.append(content)
+                    system_blocks.append({"type": "text", "text": content})
                 elif isinstance(content, list):
-                    system_parts.append("\n".join(b.get("text", "") for b in content if b.get("type") == "text"))
+                    for block in content:
+                        if not isinstance(block, dict) or block.get("type") != "text":
+                            continue
+                        system_block = {"type": "text", "text": block.get("text", "")}
+                        if "cache_control" in block:
+                            system_block["cache_control"] = block["cache_control"]
+                        system_blocks.append(system_block)
             elif role == "assistant":
                 tool_calls = msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
                 if tool_calls:  # type: ignore[truthy-bool]
@@ -237,7 +267,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             else:
                 conversation.append({"role": role, "content": content})
 
-        system: Optional[str] = "\n\n".join(system_parts) if system_parts else None
+        system: Optional[List[Dict]] = system_blocks if system_blocks else None
         return system, conversation
 
     def transform_request(
@@ -343,14 +373,17 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         body: Dict[str, Any] = {
             "model": model_name,
-            "messages": conversation,
+            "messages": _normalize_cache_control(conversation),
             "stream": stream,
             **optional_params,
             **extra_body,
         }
 
         if system is not None:
-            body["system"] = system
+            body["system"] = _normalize_cache_control(system)
+
+        if "tools" in body:
+            body["tools"] = _normalize_cache_control(body["tools"])
 
         if "max_tokens" not in body:
             body["max_tokens"] = 4096  # reasonable default; Anthropic API max varies by model
