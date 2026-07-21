@@ -510,6 +510,147 @@ class TestSnowflakeCacheControlNormalization:
         assert body["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
 
 
+class TestSnowflakeImageTransformation:
+    """
+    Cortex's Messages API only accepts images as a `source` block
+    ({"type": "image", "source": {"type": "base64", "media_type": ..., "data": ...}}) —
+    not the OpenAI-style `image_url` data-URI block that LiteLLM's Anthropic
+    pass-through adapter normalizes native Anthropic image blocks (e.g. from
+    Claude Code) into internally. Forwarding image_url blocks causes Cortex to
+    reject the request with "invalid request parameters".
+
+    Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api#image-input
+    """
+
+    def test_image_url_block_is_converted_to_anthropic_source(self):
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is in this image?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,ZmFrZS1wbmctYnl0ZXM="},
+                    },
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        image_block = body["messages"][0]["content"][1]
+        assert image_block == {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "ZmFrZS1wbmctYnl0ZXM=",
+            },
+        }
+
+    def test_image_url_block_preserves_cache_control(self):
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/jpeg;base64,ZmFrZS1qcGVnLWJ5dGVz"},
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    },
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        image_block = body["messages"][0]["content"][0]
+        assert image_block["type"] == "image"
+        assert image_block["source"] == {
+            "type": "base64",
+            "media_type": "image/jpeg",
+            "data": "ZmFrZS1qcGVnLWJ5dGVz",
+        }
+        # Normalized alongside every other content block's cache_control (ttl stripped).
+        assert image_block["cache_control"] == {"type": "ephemeral"}
+
+    def test_text_only_content_is_a_noop(self):
+        """Requests without image content transform exactly as before."""
+        config = SnowflakeConfig()
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=[{"role": "user", "content": "hello there"}],
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        assert body["messages"] == [{"role": "user", "content": "hello there"}]
+
+    def test_multiple_image_url_blocks_are_all_converted(self):
+        """
+        A single message can carry several images (e.g. comparing two screenshots).
+        Each image_url block must be converted independently, in place, preserving
+        order and each block's own media_type / cache_control.
+        """
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "compare these"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2Utb25l"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aW1hZ2UtdHdv"}},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/webp;base64,aW1hZ2UtdGhyZWU="},
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {"type": "text", "text": "which is newer?"},
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        content = body["messages"][0]["content"]
+        assert [b["type"] for b in content] == ["text", "image", "image", "image", "text"]
+        assert content[1]["source"] == {"type": "base64", "media_type": "image/png", "data": "aW1hZ2Utb25l"}
+        assert content[2]["source"] == {"type": "base64", "media_type": "image/jpeg", "data": "aW1hZ2UtdHdv"}
+        assert content[3]["source"] == {
+            "type": "base64",
+            "media_type": "image/webp",
+            "data": "aW1hZ2UtdGhyZWU=",
+        }
+        assert content[3]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in content[1]
+        assert "cache_control" not in content[2]
+
+
 class TestSnowFlakeCompletion:
     model_name = "mistral"
 

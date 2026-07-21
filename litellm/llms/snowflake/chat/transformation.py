@@ -16,6 +16,9 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    convert_to_anthropic_image_obj,
+)
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -97,6 +100,47 @@ def _normalize_messages_cache_control(messages: List[Dict]) -> List[Dict]:
             msg = {**msg, "content": _normalize_content_blocks(content)}
         normalized.append(msg)
     return normalized
+
+
+def _convert_image_url_block_to_anthropic(block: Dict) -> Dict:
+    """Convert a single OpenAI-style image_url content block to Anthropic's image/source format."""
+    image_url = block.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else image_url
+    if not isinstance(url, str) or not url:
+        return block
+
+    image_chunk = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
+    converted: Dict[str, Any] = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image_chunk["media_type"],
+            "data": image_chunk["data"],
+        },
+    }
+    if "cache_control" in block:
+        converted["cache_control"] = block["cache_control"]
+    return converted
+
+
+def _convert_image_url_blocks_to_anthropic(content: Any) -> Any:
+    """
+    Convert OpenAI-style image_url content blocks back to Anthropic's image/source format.
+
+    LiteLLM's Anthropic pass-through adapter normalizes inbound Anthropic image/source
+    blocks (e.g. from Claude Code) into OpenAI-style image_url blocks with a data URI so
+    the request can flow through the generic litellm.acompletion() path. Cortex's Messages
+    API only accepts the native image/source format — forwarding image_url blocks causes
+    Cortex to reject the request with "invalid request parameters".
+
+    Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api#image-input
+    """
+    if not isinstance(content, list):
+        return content
+    return [
+        _convert_image_url_block_to_anthropic(b) if isinstance(b, dict) and b.get("type") == "image_url" else b
+        for b in content
+    ]
 
 
 def _normalize_tools_cache_control(tools: Any) -> Any:
@@ -292,7 +336,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                 else:
                     conversation.append({"role": "user", "content": [tool_result_block]})
             else:
-                conversation.append({"role": role, "content": content})
+                conversation.append({"role": role, "content": _convert_image_url_blocks_to_anthropic(content)})
 
         system: Optional[List[Dict]] = system_blocks if system_blocks else None
         return system, conversation
