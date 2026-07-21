@@ -604,6 +604,52 @@ class TestSnowflakeImageTransformation:
 
         assert body["messages"] == [{"role": "user", "content": "hello there"}]
 
+    def test_multiple_image_url_blocks_are_all_converted(self):
+        """
+        A single message can carry several images (e.g. comparing two screenshots).
+        Each image_url block must be converted independently, in place, preserving
+        order and each block's own media_type / cache_control.
+        """
+        config = SnowflakeConfig()
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "compare these"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2Utb25l"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aW1hZ2UtdHdv"}},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/webp;base64,aW1hZ2UtdGhyZWU="},
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                    {"type": "text", "text": "which is newer?"},
+                ],
+            }
+        ]
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=messages,
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        content = body["messages"][0]["content"]
+        assert [b["type"] for b in content] == ["text", "image", "image", "image", "text"]
+        assert content[1]["source"] == {"type": "base64", "media_type": "image/png", "data": "aW1hZ2Utb25l"}
+        assert content[2]["source"] == {"type": "base64", "media_type": "image/jpeg", "data": "aW1hZ2UtdHdv"}
+        assert content[3]["source"] == {
+            "type": "base64",
+            "media_type": "image/webp",
+            "data": "aW1hZ2UtdGhyZWU=",
+        }
+        assert content[3]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in content[1]
+        assert "cache_control" not in content[2]
+
 
 class TestSnowFlakeCompletion:
     model_name = "mistral"
