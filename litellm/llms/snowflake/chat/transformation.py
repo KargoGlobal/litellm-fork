@@ -143,6 +143,35 @@ def _convert_image_url_blocks_to_anthropic(content: Any) -> Any:
     ]
 
 
+def _convert_tool_result_content_to_anthropic(content: Any) -> Any:
+    """
+    Build Anthropic tool_result `content` from the OpenAI-format value the pass-through
+    adapter produced.
+
+    A `tool_result` carrying a single image is flattened by the adapter into a bare
+    `data:<media_type>;base64,<data>` string (see AnthropicAdapter's single-item image
+    branch), and a multi-part result becomes a list of OpenAI content blocks. Cortex's
+    Messages API follows the Anthropic spec, where an image result must be an image/source
+    content block — a data-URI string is read as literal text and the image is lost.
+
+    - a `data:image/...;base64,...` string -> `[{"type": "image", "source": {...}}]`
+    - a list of OpenAI content blocks -> each block converted (text passthrough,
+      image_url -> image/source)
+    - any other plain string (a normal text result) -> returned unchanged, which is the
+      idiomatic Anthropic shape for text tool results
+    - any other value (e.g. a dict of structured tool output) -> JSON-serialized to a string
+
+    Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api#image-input
+    """
+    if isinstance(content, str):
+        if content.startswith("data:image/"):
+            return [_convert_image_url_block_to_anthropic({"type": "image_url", "image_url": {"url": content}})]
+        return content
+    if isinstance(content, list):
+        return _convert_image_url_blocks_to_anthropic(content)
+    return json.dumps(content)
+
+
 def _normalize_tools_cache_control(tools: Any) -> Any:
     """Normalize a tool's own top-level cache_control breakpoint without descending into input_schema."""
     if not isinstance(tools, list):
@@ -319,7 +348,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                 tool_call_id = (
                     msg.get("tool_call_id", "") if isinstance(msg, dict) else getattr(msg, "tool_call_id", "")
                 )
-                tool_content = content if isinstance(content, str) else json.dumps(content)
+                tool_content = _convert_tool_result_content_to_anthropic(content)
                 tool_result_block = {
                     "type": "tool_result",
                     "tool_use_id": tool_call_id,

@@ -651,6 +651,126 @@ class TestSnowflakeImageTransformation:
         assert "cache_control" not in content[2]
 
 
+class TestSnowflakeToolResultImageTransformation:
+    """
+    When a tool (e.g. Claude Code's Read) returns an image, Claude Code sends a native
+    Anthropic tool_result whose content is [{"type": "image", "source": {...}}]. LiteLLM's
+    Anthropic pass-through adapter flattens that into an OpenAI `tool` message: a single
+    image becomes a bare `data:<media_type>;base64,<data>` string, and a multi-part result
+    becomes a list of OpenAI content blocks.
+
+    Cortex's Messages API follows the Anthropic spec, where an image tool result must be an
+    image/source content block. Forwarding the data-URI string verbatim (or json.dumps'ing
+    the block list) makes Cortex read the image as literal text, so the model can't see it.
+
+    Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api#image-input
+    """
+
+    def _tool_conversation(self, tool_content):
+        return [
+            {"role": "user", "content": "read the image"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "toolu_repro_01",
+                        "type": "function",
+                        "function": {"name": "Read", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_repro_01", "content": tool_content},
+        ]
+
+    def _tool_result_block(self, body):
+        for msg in body["messages"]:
+            content = msg.get("content")
+            if isinstance(content, list) and content and content[0].get("type") == "tool_result":
+                return content[0]
+        raise AssertionError("no tool_result block found in transformed messages")
+
+    def test_single_image_tool_result_string_becomes_image_source(self):
+        """
+        A single-image tool_result is flattened by the adapter into a bare data-URI string.
+        It must be turned back into an image/source content block, not forwarded as text.
+        """
+        config = SnowflakeConfig()
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=self._tool_conversation("data:image/png;base64,ZmFrZS1wbmctYnl0ZXM="),
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        tool_result = self._tool_result_block(body)
+        assert tool_result["tool_use_id"] == "toolu_repro_01"
+        assert tool_result["content"] == [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "ZmFrZS1wbmctYnl0ZXM=",
+                },
+            }
+        ]
+
+    def test_multi_part_tool_result_list_converts_each_block(self):
+        """
+        A tool_result with text + image arrives from the adapter as a list of OpenAI blocks.
+        Each block must be converted independently: text passthrough, image_url -> image/source.
+        The whole list must never be json.dumps'd into a single text blob.
+        """
+        config = SnowflakeConfig()
+
+        tool_content = [
+            {"type": "text", "text": "here is the file"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,aW1hZ2UtYnl0ZXM="}},
+        ]
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=self._tool_conversation(tool_content),
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        tool_result = self._tool_result_block(body)
+        assert tool_result["content"] == [
+            {"type": "text", "text": "here is the file"},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": "aW1hZ2UtYnl0ZXM=",
+                },
+            },
+        ]
+
+    def test_plain_text_tool_result_stays_a_string(self):
+        """
+        A normal (non-image) text tool_result is the idiomatic bare-string Anthropic shape
+        and must pass through unchanged — not get wrapped in a content-block list, and not
+        get mistaken for a data URI.
+        """
+        config = SnowflakeConfig()
+
+        body = config.transform_request(
+            model="snowflake/claude-sonnet-5",
+            messages=self._tool_conversation("15 degrees Celsius, sunny"),
+            optional_params={"max_tokens": 100},
+            litellm_params={},
+            headers={},
+        )
+
+        tool_result = self._tool_result_block(body)
+        assert tool_result["content"] == "15 degrees Celsius, sunny"
+
+
 class TestSnowFlakeCompletion:
     model_name = "mistral"
 
