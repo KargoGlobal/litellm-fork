@@ -6,7 +6,8 @@ on:
 jobs:
   build-and-push:
     runs-on:
-      - self-hosted
+      - kargo
+      - isolated
       - x64
     steps:
       - name: build and push
