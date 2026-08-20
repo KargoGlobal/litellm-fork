@@ -238,11 +238,9 @@ class ResetBudgetJob:
         await self.reset_budget_windows()
 
     async def _with_db_retry(self, operation: Callable[[], Awaitable[_RowT]], *, reason: str) -> _RowT:
-        """Run one DB operation with a single reconnect-and-retry on a transport
-        error, so a dropped connection costs one retry instead of the whole tick.
-
-        Every write here is an idempotent spend-zeroing keyed on rows that are
-        still due, so replaying one after an ambiguous failure is safe.
+        """Reconnect and retry once on a transport error, so a dropped connection
+        costs one retry instead of the whole tick. Every write here zeroes spend on
+        rows that are still due, so replaying one after an ambiguous failure is safe.
         """
         return await call_with_db_reconnect_retry(self.prisma_client, operation, reason=reason)
 
