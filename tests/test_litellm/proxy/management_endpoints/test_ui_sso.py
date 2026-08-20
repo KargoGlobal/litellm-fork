@@ -1606,6 +1606,270 @@ async def test_get_generic_sso_response_with_empty_headers():
                 assert result == mock_sso_response
 
 
+@pytest.mark.asyncio
+async def test_get_generic_sso_response_includes_token_claims_when_enabled(monkeypatch):
+    import jwt as pyjwt
+
+    from litellm.proxy.management_endpoints.ui_sso import get_generic_sso_response
+    from litellm.proxy._types import LitellmUserRoles
+
+    mock_request = MagicMock(spec=Request)
+    mock_jwt_handler = MagicMock(spec=JWTHandler)
+    mock_sso_jwt_handler = MagicMock(spec=JWTHandler)
+    mock_sso_jwt_handler.get_all_jwt_team_ids.return_value = ["team-from-userinfo"]
+    mock_sso_jwt_handler.get_team_ids_from_jwt.return_value = []
+
+    userinfo = {
+        "sub": "subject-only",
+        "groups": ["admins"],
+        "access_token": "userinfo-access-token",
+    }
+    access_token = pyjwt.encode(
+        {
+            "upn": "token-user@example.com",
+            "email": "token-user@example.com",
+            "given_name": "Token",
+            "family_name": "User",
+            "display_name": "Token User",
+        },
+        "test-secret",
+        algorithm="HS256",
+    )
+    mock_sso_instance = MagicMock()
+    mock_sso_instance.access_token = access_token
+    mock_sso_instance.id_token = None
+
+    def fake_create_provider(*, response_convertor, **_kwargs):
+        mock_sso_instance.verify_and_process = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: response_convertor(userinfo, object())
+        )
+        return MagicMock(return_value=mock_sso_instance)
+
+    monkeypatch.setenv("GENERIC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("GENERIC_AUTHORIZATION_ENDPOINT", "https://auth.example.com/auth")
+    monkeypatch.setenv("GENERIC_TOKEN_ENDPOINT", "https://auth.example.com/token")
+    monkeypatch.setenv("GENERIC_USERINFO_ENDPOINT", "https://auth.example.com/userinfo")
+    monkeypatch.setenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "true")
+    monkeypatch.setenv("GENERIC_USER_ID_ATTRIBUTE", "upn")
+    monkeypatch.setenv("GENERIC_USER_EMAIL_ATTRIBUTE", "email")
+    monkeypatch.setenv("GENERIC_USER_FIRST_NAME_ATTRIBUTE", "given_name")
+    monkeypatch.setenv("GENERIC_USER_LAST_NAME_ATTRIBUTE", "family_name")
+    monkeypatch.setenv("GENERIC_USER_DISPLAY_NAME_ATTRIBUTE", "display_name")
+    monkeypatch.setenv("GENERIC_ROLE_MAPPINGS_ROLES", "{'proxy_admin': ['admins']}")
+    monkeypatch.setenv("GENERIC_ROLE_MAPPINGS_GROUP_CLAIM", "groups")
+
+    with patch("fastapi_sso.sso.base.DiscoveryDocument"):
+        with patch("fastapi_sso.sso.generic.create_provider", side_effect=fake_create_provider):
+            result, received_response, _, _ = await get_generic_sso_response(
+                request=mock_request,
+                jwt_handler=mock_jwt_handler,
+                generic_client_id="test-client",
+                redirect_url="http://test.com/callback",
+                sso_jwt_handler=mock_sso_jwt_handler,
+            )
+
+    assert isinstance(result, CustomOpenID)
+    assert result.id == "token-user@example.com"
+    assert result.email == "token-user@example.com"
+    assert result.first_name == "Token"
+    assert result.last_name == "User"
+    assert result.display_name == "Token User"
+    assert result.team_ids == ["team-from-userinfo"]
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+    assert received_response is not None
+    assert "access_token" not in received_response
+    assert "id_token" not in received_response
+    assert "refresh_token" not in received_response
+
+
+@pytest.mark.asyncio
+async def test_get_generic_sso_response_does_not_include_token_claims_when_disabled(monkeypatch):
+    import jwt as pyjwt
+
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.management_endpoints.ui_sso import get_generic_sso_response
+
+    mock_request = MagicMock(spec=Request)
+    mock_jwt_handler = MagicMock(spec=JWTHandler)
+    mock_sso_jwt_handler = MagicMock(spec=JWTHandler)
+    mock_sso_jwt_handler.get_all_jwt_team_ids.return_value = ["team-from-userinfo"]
+    mock_sso_jwt_handler.get_team_ids_from_jwt.return_value = []
+    access_token = pyjwt.encode({"upn": "token-user@example.com"}, "test-secret", algorithm="HS256")
+    userinfo = {"sub": "subject-only", "groups": ["admins"], "access_token": "userinfo-access-token"}
+    mock_sso_instance = MagicMock()
+    mock_sso_instance.access_token = access_token
+    mock_sso_instance.id_token = None
+
+    def fake_create_provider(*, response_convertor, **_kwargs):
+        mock_sso_instance.verify_and_process = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: response_convertor(userinfo, object())
+        )
+        return MagicMock(return_value=mock_sso_instance)
+
+    monkeypatch.setenv("GENERIC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("GENERIC_AUTHORIZATION_ENDPOINT", "https://auth.example.com/auth")
+    monkeypatch.setenv("GENERIC_TOKEN_ENDPOINT", "https://auth.example.com/token")
+    monkeypatch.setenv("GENERIC_USERINFO_ENDPOINT", "https://auth.example.com/userinfo")
+    monkeypatch.setenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "false")
+    monkeypatch.setenv("GENERIC_USER_ID_ATTRIBUTE", "upn")
+    monkeypatch.setenv("GENERIC_USER_EMAIL_ATTRIBUTE", "email")
+    monkeypatch.setenv("GENERIC_USER_DISPLAY_NAME_ATTRIBUTE", "display_name")
+    monkeypatch.setenv("GENERIC_ROLE_MAPPINGS_ROLES", "{'proxy_admin': ['admins']}")
+    monkeypatch.setenv("GENERIC_ROLE_MAPPINGS_GROUP_CLAIM", "groups")
+
+    with patch("fastapi_sso.sso.base.DiscoveryDocument"):
+        with patch("fastapi_sso.sso.generic.create_provider", side_effect=fake_create_provider):
+            result, received_response, _, _ = await get_generic_sso_response(
+                request=mock_request,
+                jwt_handler=mock_jwt_handler,
+                generic_client_id="test-client",
+                redirect_url="http://test.com/callback",
+                sso_jwt_handler=mock_sso_jwt_handler,
+            )
+
+    assert isinstance(result, CustomOpenID)
+    assert result.id is None
+    assert result.email is None
+    assert result.display_name is None
+    assert result.team_ids == ["team-from-userinfo"]
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+    assert received_response == {"sub": "subject-only", "groups": ["admins"]}
+
+
+def test_merge_sso_token_claims_precedence_and_invalid_tokens():
+    import jwt as pyjwt
+
+    from litellm.proxy.management_endpoints.ui_sso import _merge_sso_token_claims
+
+    id_token = pyjwt.encode(
+        {"preferred_username": "id-user", "email": "id@example.com", "id_only": "id-value"},
+        "test-secret",
+        algorithm="HS256",
+    )
+    access_token = pyjwt.encode(
+        {"preferred_username": "access-user", "email": "access@example.com", "access_only": "access-value"},
+        "test-secret",
+        algorithm="HS256",
+    )
+
+    merged = _merge_sso_token_claims(
+        userinfo={"preferred_username": "userinfo-user", "email": None, "userinfo_only": "userinfo-value"},
+        id_token=id_token,
+        access_token=access_token,
+    )
+
+    assert merged["preferred_username"] == "userinfo-user"
+    assert merged["email"] == "id@example.com"
+    assert merged["id_only"] == "id-value"
+    assert merged["access_only"] == "access-value"
+
+    userinfo_only = _merge_sso_token_claims(
+        userinfo={"sub": "userinfo-user", "email": "userinfo@example.com"},
+        id_token=pyjwt.encode({}, "test-secret", algorithm="HS256"),
+        access_token="opaque-access-token",
+    )
+
+    assert userinfo_only == {"sub": "userinfo-user", "email": "userinfo@example.com"}
+
+
+@pytest.mark.asyncio
+async def test_get_generic_sso_response_pkce_received_response_excludes_credentials(monkeypatch):
+    import jwt as pyjwt
+
+    from litellm.proxy.management_endpoints.ui_sso import get_generic_sso_response
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.query_params.get.side_effect = lambda key: {"code": "test-code", "state": "test-state"}.get(key)
+    mock_request.cookies = {"litellm_oauth_state": "test-state"}
+    mock_jwt_handler = MagicMock(spec=JWTHandler)
+    access_token = pyjwt.encode({"sub": "token-user"}, "test-secret", algorithm="HS256")
+    combined_response = {
+        "sub": "userinfo-user",
+        "access_token": access_token,
+        "id_token": "id-token-secret",
+        "refresh_token": "refresh-token-secret",
+    }
+    mock_sso_instance = MagicMock()
+    mock_sso_instance.access_token = None
+    mock_sso_instance.id_token = None
+
+    def fake_create_provider(*_args, **_kwargs):
+        return MagicMock(return_value=mock_sso_instance)
+
+    monkeypatch.setenv("GENERIC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("GENERIC_AUTHORIZATION_ENDPOINT", "https://auth.example.com/auth")
+    monkeypatch.setenv("GENERIC_TOKEN_ENDPOINT", "https://auth.example.com/token")
+    monkeypatch.setenv("GENERIC_USERINFO_ENDPOINT", "https://auth.example.com/userinfo")
+    monkeypatch.setenv("GENERIC_CLIENT_USE_PKCE", "true")
+    monkeypatch.setenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "true")
+
+    with (
+        patch("fastapi_sso.sso.base.DiscoveryDocument"),
+        patch("fastapi_sso.sso.generic.create_provider", side_effect=fake_create_provider),
+        patch.object(
+            SSOAuthenticationHandler,
+            "prepare_token_exchange_parameters",
+            new=AsyncMock(return_value={"code_verifier": "verifier", "_pkce_cache_key": None}),
+        ),
+        patch.object(SSOAuthenticationHandler, "_pkce_token_exchange", new=AsyncMock(return_value=combined_response)),
+    ):
+        _, received_response, _, _ = await get_generic_sso_response(
+            request=mock_request,
+            jwt_handler=mock_jwt_handler,
+            generic_client_id="test-client",
+            redirect_url="http://test.com/callback",
+            sso_jwt_handler=None,
+        )
+
+    assert received_response == {"sub": "userinfo-user"}
+
+
+@pytest.mark.asyncio
+async def test_get_generic_sso_response_ignores_opaque_and_empty_token_claims(monkeypatch):
+    import jwt as pyjwt
+
+    from litellm.proxy.management_endpoints.ui_sso import get_generic_sso_response
+
+    mock_request = MagicMock(spec=Request)
+    mock_jwt_handler = MagicMock(spec=JWTHandler)
+    userinfo = {
+        "preferred_username": "userinfo-user",
+        "email": "userinfo@example.com",
+        "sub": "User Info",
+    }
+    mock_sso_instance = MagicMock()
+    mock_sso_instance.access_token = "opaque-access-token"
+    mock_sso_instance.id_token = pyjwt.encode({}, "test-secret", algorithm="HS256")
+
+    def fake_create_provider(*, response_convertor, **_kwargs):
+        mock_sso_instance.verify_and_process = AsyncMock(
+            side_effect=lambda *_args, **_kwargs: response_convertor(userinfo, object())
+        )
+        return MagicMock(return_value=mock_sso_instance)
+
+    monkeypatch.setenv("GENERIC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("GENERIC_AUTHORIZATION_ENDPOINT", "https://auth.example.com/auth")
+    monkeypatch.setenv("GENERIC_TOKEN_ENDPOINT", "https://auth.example.com/token")
+    monkeypatch.setenv("GENERIC_USERINFO_ENDPOINT", "https://auth.example.com/userinfo")
+    monkeypatch.setenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "true")
+
+    with patch("fastapi_sso.sso.base.DiscoveryDocument"):
+        with patch("fastapi_sso.sso.generic.create_provider", side_effect=fake_create_provider):
+            result, received_response, _, _ = await get_generic_sso_response(
+                request=mock_request,
+                jwt_handler=mock_jwt_handler,
+                generic_client_id="test-client",
+                redirect_url="http://test.com/callback",
+                sso_jwt_handler=None,
+            )
+
+    assert isinstance(result, CustomOpenID)
+    assert result.id == "userinfo-user"
+    assert result.email == "userinfo@example.com"
+    assert result.display_name == "User Info"
+    assert received_response == userinfo
+
+
 class TestCLISSOCallbackFunction:
     """Test the cli_sso_callback function specifically"""
 

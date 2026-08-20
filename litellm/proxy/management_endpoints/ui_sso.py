@@ -19,6 +19,7 @@ import secrets
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from html import escape
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -1002,6 +1003,36 @@ def process_sso_jwt_access_token(
     return None
 
 
+def _merge_sso_token_claims(
+    userinfo: Mapping[str, object],
+    id_token: str | None,
+    access_token: str | None,
+) -> Mapping[str, object]:
+    id_token_claims: Mapping[str, object] = MappingProxyType({})  # rebind-ok: preserve valid claims from each token
+    if id_token:
+        try:
+            id_token_claims = TypeAdapter(Mapping[str, object]).validate_python(
+                jwt.decode(id_token, options={"verify_signature": False})  # mutable-ok: PyJWT adds decode defaults
+            )  # rebind-ok: preserve valid claims from each token
+        except (jwt.exceptions.InvalidTokenError, ValidationError):
+            verbose_proxy_logger.debug("SSO id_token is not a decodable JWT, skipping token claims")
+
+    access_token_claims: Mapping[str, object] = MappingProxyType({})  # rebind-ok: preserve valid claims from each token
+    if access_token:
+        try:
+            access_token_claims = TypeAdapter(Mapping[str, object]).validate_python(
+                jwt.decode(access_token, options={"verify_signature": False})  # mutable-ok: PyJWT adds decode defaults
+            )  # rebind-ok: preserve valid claims from each token
+        except (jwt.exceptions.InvalidTokenError, ValidationError):
+            verbose_proxy_logger.debug("SSO access_token is not a decodable JWT, skipping token claims")
+
+    sources: Final = (userinfo, id_token_claims, access_token_claims)
+    claim_names: Final = frozenset(key for source in sources for key in source)
+    return MappingProxyType(
+        {key: next((source[key] for source in sources if source.get(key) is not None), None) for key in claim_names}
+    )
+
+
 async def _raise_if_sso_exceeds_free_user_limit(premium_user: bool, prisma_client: PrismaClient | None) -> None:
     """Free tier allows SSO for up to 5 billable users; beyond that requires an Enterprise license."""
     if premium_user is True:
@@ -1534,12 +1565,32 @@ async def get_generic_sso_response(
 
     role_mappings: Final = await _setup_role_mappings()
     team_mappings: Final = await _setup_team_mappings()
+    generic_include_token_claims: Final = os.getenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "false").lower() == "true"
+    pkce_configured: Final = os.getenv("GENERIC_CLIENT_USE_PKCE", "false").lower() == "true"
 
-    def response_convertor(response, client):
+    def response_convertor(response: Mapping[str, object], client: object):
         nonlocal received_response  # return for user debugging
-        received_response = response
+        response_mapping: Final = response
+        id_token_value: Final = response_mapping.get("id_token") if pkce_configured else generic_sso.id_token
+        access_token_value: Final = (
+            response_mapping.get("access_token") if pkce_configured else generic_sso.access_token
+        )
+        id_token: Final = id_token_value if isinstance(id_token_value, str) else generic_sso.id_token
+        access_token: Final = access_token_value if isinstance(access_token_value, str) else generic_sso.access_token
+        converted_response: Final = (
+            _merge_sso_token_claims(
+                userinfo=response_mapping,
+                id_token=id_token,
+                access_token=access_token,
+            )
+            if generic_include_token_claims
+            else response_mapping
+        )
+        received_response = {  # mutable-ok: preserve the existing dict return contract
+            key: value for key, value in converted_response.items() if key not in _OAUTH_TOKEN_FIELDS
+        }
         return generic_response_convertor(
-            response=response,
+            response=converted_response,
             jwt_handler=jwt_handler,
             sso_jwt_handler=sso_jwt_handler,
             role_mappings=role_mappings,
@@ -1641,13 +1692,6 @@ async def get_generic_sso_response(
             # Pass the full response so custom response_convertor implementations
             # can access all fields (including id_token for claim extraction).
             result = response_convertor(combined_response, generic_sso)
-            # Strip bearer credentials from combined_response before storing in
-            # received_response. received_response may appear in restricted-group
-            # error messages — bearer tokens (access_token, id_token, refresh_token)
-            # must not be exposed to callers.
-            # Assign directly rather than relying on nonlocal mutation so that Pyright
-            # can track that received_response is non-None from this point on.
-            received_response = {k: v for k, v in combined_response.items() if k not in _OAUTH_TOKEN_FIELDS}
             sso_assertion = assertion_from_sso_login(
                 combined_response.get("id_token"), combined_response.get("refresh_token")
             )
