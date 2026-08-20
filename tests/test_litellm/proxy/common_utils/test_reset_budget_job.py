@@ -8,6 +8,8 @@ from datetime import time as dt_time
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import prisma
 import pytest
 
 sys.path.insert(0, os.path.abspath("../../.."))  # Adds the parent directory to the system path
@@ -1932,3 +1934,141 @@ def test_user_and_team_chunks_report_progress_despite_a_failed_row(
     assert client.fetches_by_table[table_name] == 2
     assert len(_batch_writes(client, table_name, op="update")) == 2
     assert [call["call_type"] for call in logging_obj.service_logging_obj.failure_calls] == [call_type]
+
+
+class FlakyPrismaClient(MockPrismaClient):
+    """A client whose first N reads (or first N batch commits) fail with a
+    transport error, and which records every reconnect attempt.
+    """
+
+    def __init__(self, *, read_failures: int = 0, commit_failures: int = 0, error: Exception | None = None):
+        super().__init__()
+        self.reconnect_reasons: List[str] = []
+        self.read_attempts: int = 0
+        self.commit_attempts: int = 0
+        self._read_failures = read_failures
+        self._commit_failures = commit_failures
+        self._error = error or httpx.ConnectError("All connection attempts failed")
+
+        outer = self
+        original_batch = self.db.batch_
+
+        def _batch_():
+            batcher = original_batch()
+            batch_commit = batcher.commit
+
+            async def _maybe_failing_commit():
+                outer.commit_attempts += 1
+                if outer._commit_failures > 0:
+                    outer._commit_failures -= 1
+                    raise outer._error
+                return await batch_commit()
+
+            batcher.commit = _maybe_failing_commit
+            return batcher
+
+        self.db.batch_ = _batch_
+
+    async def attempt_db_reconnect(self, *, reason, timeout_seconds=None, lock_timeout_seconds=None) -> bool:
+        self.reconnect_reasons.append(reason)
+        return True
+
+    async def get_data(self, table_name, query_type, **kwargs):
+        self.read_attempts += 1
+        if self._read_failures > 0:
+            self._read_failures -= 1
+            raise self._error
+        return await super().get_data(table_name, query_type, **kwargs)
+
+
+def _due_row(table: str, identifier: str):
+    now = datetime.now(timezone.utc)
+    id_field = {"key": "token", "user": "user_id", "team": "team_id"}[table]
+    return type(
+        "Row",
+        (),
+        {
+            "spend": 42.0,
+            "budget_duration": "30d",
+            "budget_reset_at": now - timedelta(seconds=1),
+            id_field: identifier,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "phase, table_name, reason",
+    [
+        ("reset_budget_for_litellm_keys", "key", "reset_budget_read_keys_failure"),
+        ("reset_budget_for_litellm_users", "user", "reset_budget_read_users_failure"),
+        ("reset_budget_for_litellm_teams", "team", "reset_budget_read_teams_failure"),
+    ],
+    ids=["keys", "users", "teams"],
+)
+def test_transient_transport_error_on_read_reconnects_and_still_resets(phase, table_name, reason):
+    """A dropped connection on the read must cost one reconnect-and-retry, not
+    the whole tick (LIT-5372). Pre-fix the httpx.ConnectError was swallowed and
+    the phase reset nothing until the next tick, 10 minutes later.
+    """
+    client = FlakyPrismaClient(read_failures=1)
+    client.data[table_name] = [_due_row(table_name, "row-1")]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(getattr(job, phase)())
+
+    assert client.reconnect_reasons == [reason]
+    assert len(_batch_writes(client, table_name, op="update")) == 1
+
+
+def test_transient_transport_error_on_write_reconnects_and_commits():
+    """The spend-zeroing write is idempotent (keyed on rows that are still due),
+    so an ambiguous transport failure is retried rather than skipped.
+    """
+    client = FlakyPrismaClient(commit_failures=1)
+    client.data["key"] = [_due_row("key", "tok-1")]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(job.reset_budget_for_litellm_keys())
+
+    assert client.reconnect_reasons == ["reset_budget_write_keys_failure"]
+    assert client.commit_attempts == 2
+    assert [w["where"]["token"] for w in _batch_writes(client, "key", op="update")] == ["tok-1"]
+
+
+def test_transport_error_on_budget_cascade_read_reconnects_and_commits():
+    client = FlakyPrismaClient(read_failures=1)
+    budget = _budget_row(budget_id="b-1", budget_duration="1d")
+    client.data["budget"] = [budget]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(job.reset_budget_for_litellm_budget_table())
+
+    assert client.reconnect_reasons == ["reset_budget_read_budgets_failure"]
+    assert [w["where"]["budget_id"] for w in _batch_writes(client, "budget", op="update_many")] == ["b-1"]
+
+
+def test_non_transport_error_still_surfaces_without_a_reconnect():
+    """A UniqueViolationError means the DB is reachable and the statement was
+    refused, so reconnecting would be pointless: the phase must fail as before.
+    """
+    client = FlakyPrismaClient(read_failures=1, error=prisma.errors.UniqueViolationError(MagicMock()))
+    client.data["key"] = [_due_row("key", "tok-1")]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(job.reset_budget_for_litellm_keys())
+
+    assert client.reconnect_reasons == []
+    assert client.read_attempts == 1
+    assert _batch_writes(client, "key") == []
+
+
+def test_transport_error_that_outlives_the_reconnect_is_not_retried_forever():
+    client = FlakyPrismaClient(read_failures=2)
+    client.data["key"] = [_due_row("key", "tok-1")]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(job.reset_budget_for_litellm_keys())
+
+    assert client.reconnect_reasons == ["reset_budget_read_keys_failure"]
+    assert client.read_attempts == 2
+    assert _batch_writes(client, "key") == []
