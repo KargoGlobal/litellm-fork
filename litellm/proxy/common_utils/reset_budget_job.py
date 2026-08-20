@@ -17,6 +17,7 @@ from litellm.constants import (
     RESET_BUDGET_JOB_MAX_CHUNKS_PER_RUN,
 )
 from litellm.proxy._types import (
+    DB_RETRY_SAFE_ERROR_TYPES,
     LiteLLM_BudgetTableFull,
     LiteLLM_EndUserTable,
     LiteLLM_TeamTable,
@@ -239,10 +240,21 @@ class ResetBudgetJob:
 
     async def _with_db_retry(self, operation: Callable[[], Awaitable[_RowT]], *, reason: str) -> _RowT:
         """Reconnect and retry once on a transport error, so a dropped connection
-        costs one retry instead of the whole tick. Every write here zeroes spend on
-        rows that are still due, so replaying one after an ambiguous failure is safe.
+        costs one retry instead of the whole tick.
         """
         return await call_with_db_reconnect_retry(self.prisma_client, operation, reason=reason)
+
+    async def _with_db_write_retry(self, operation: Callable[[], Awaitable[_RowT]], *, reason: str) -> _RowT:
+        """Same, for writes: only replay when the statements provably never
+        reached the database. A reset zeroes spend unconditionally, so replaying
+        an ambiguous commit would erase spend accrued since it landed.
+        """
+        return await call_with_db_reconnect_retry(
+            self.prisma_client,
+            operation,
+            reason=reason,
+            retry_safe_error_types=DB_RETRY_SAFE_ERROR_TYPES,
+        )
 
     @staticmethod
     async def _invalidate_spend_counter(counter_key: str) -> None:
@@ -400,7 +412,7 @@ class ResetBudgetJob:
         if not cascade.budget_ids:
             return
 
-        await self._with_db_retry(
+        await self._with_db_write_retry(
             lambda: self._commit_budget_cascade_once(cascade),
             reason="reset_budget_write_budget_cascade_failure",
         )
@@ -539,7 +551,7 @@ class ResetBudgetJob:
         aborts the entire batch — silently leaving spend over the cap and
         budget_reset_at unchanged forever.
         """
-        await self._with_db_retry(
+        await self._with_db_write_retry(
             lambda: self._write_key_reset_updates_once(updated_keys),
             reason="reset_budget_write_keys_failure",
         )
@@ -559,7 +571,7 @@ class ResetBudgetJob:
         that trips Prisma's DataError on rows carrying unrecognised fields
         (see #27730).
         """
-        await self._with_db_retry(
+        await self._with_db_write_retry(
             lambda: self._write_user_reset_updates_once(updated_users),
             reason="reset_budget_write_users_failure",
         )
@@ -577,7 +589,7 @@ class ResetBudgetJob:
         that trips Prisma's DataError on rows carrying unrecognised fields
         (see #27730).
         """
-        await self._with_db_retry(
+        await self._with_db_write_retry(
             lambda: self._write_team_reset_updates_once(updated_teams),
             reason="reset_budget_write_teams_failure",
         )
@@ -1015,7 +1027,7 @@ class ResetBudgetJob:
                     ):
                         changed = True
                 if changed:
-                    await self._with_db_retry(
+                    await self._with_db_write_retry(
                         lambda: VerificationTokenRepository(self.prisma_client).table.update(
                             where={"token": row["token"]},
                             data={"budget_limits": json.dumps(windows)},
@@ -1050,7 +1062,7 @@ class ResetBudgetJob:
                     ):
                         changed = True
                 if changed:
-                    await self._with_db_retry(
+                    await self._with_db_write_retry(
                         lambda: TeamRepository(self.prisma_client).table.update(
                             where={"team_id": row["team_id"]},
                             data={"budget_limits": json.dumps(windows)},

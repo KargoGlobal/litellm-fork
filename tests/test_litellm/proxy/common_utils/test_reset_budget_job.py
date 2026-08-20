@@ -2020,19 +2020,60 @@ def test_transient_transport_error_on_read_reconnects_and_still_resets(phase, ta
     assert len(_batch_writes(client, table_name, op="update")) == 1
 
 
-def test_transient_transport_error_on_write_reconnects_and_commits():
-    """The spend-zeroing write is idempotent (keyed on rows that are still due),
-    so an ambiguous transport failure is retried rather than skipped.
+@pytest.mark.parametrize(
+    "phase, table_name, reason",
+    [
+        ("reset_budget_for_litellm_keys", "key", "reset_budget_write_keys_failure"),
+        ("reset_budget_for_litellm_users", "user", "reset_budget_write_users_failure"),
+        ("reset_budget_for_litellm_teams", "team", "reset_budget_write_teams_failure"),
+    ],
+    ids=["keys", "users", "teams"],
+)
+def test_connect_error_on_write_reconnects_and_commits(phase, table_name, reason):
+    """A ConnectError proves the commit never reached the database, so replaying
+    it cannot double-apply anything: the rows still get reset on this tick.
     """
     client = FlakyPrismaClient(commit_failures=1)
+    client.data[table_name] = [_due_row(table_name, "row-1")]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(getattr(job, phase)())
+
+    assert client.reconnect_reasons == [reason]
+    assert client.commit_attempts == 2
+    assert len(_batch_writes(client, table_name, op="update")) == 1
+
+
+@pytest.mark.parametrize("ambiguous_error_name", ["ReadError", "ReadTimeout"])
+def test_ambiguous_transport_error_on_write_is_not_replayed(ambiguous_error_name):
+    """A post-send transport error leaves the commit outcome unknown. Since the
+    reset zeroes spend unconditionally, replaying it would erase spend accrued
+    after a commit that actually landed, so only reads may retry these.
+    """
+    client = FlakyPrismaClient(
+        commit_failures=1,
+        error=getattr(httpx, ambiguous_error_name)("ambiguous"),
+    )
     client.data["key"] = [_due_row("key", "tok-1")]
     job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
 
     asyncio.run(job.reset_budget_for_litellm_keys())
 
-    assert client.reconnect_reasons == ["reset_budget_write_keys_failure"]
-    assert client.commit_attempts == 2
-    assert [w["where"]["token"] for w in _batch_writes(client, "key", op="update")] == ["tok-1"]
+    assert client.reconnect_reasons == []
+    assert client.commit_attempts == 1
+
+
+@pytest.mark.parametrize("ambiguous_error_name", ["ReadError", "ReadTimeout"])
+def test_ambiguous_transport_error_on_read_still_retries(ambiguous_error_name):
+    """Reads have nothing to double-apply, so the full transport class retries."""
+    client = FlakyPrismaClient(read_failures=1, error=getattr(httpx, ambiguous_error_name)("ambiguous"))
+    client.data["key"] = [_due_row("key", "tok-1")]
+    job = ResetBudgetJob(proxy_logging_obj=MockProxyLogging(), prisma_client=client)
+
+    asyncio.run(job.reset_budget_for_litellm_keys())
+
+    assert client.reconnect_reasons == ["reset_budget_read_keys_failure"]
+    assert len(_batch_writes(client, "key", op="update")) == 1
 
 
 def test_transport_error_on_budget_cascade_read_reconnects_and_commits():
@@ -2072,3 +2113,53 @@ def test_transport_error_that_outlives_the_reconnect_is_not_retried_forever():
     assert client.reconnect_reasons == ["reset_budget_read_keys_failure"]
     assert client.read_attempts == 2
     assert _batch_writes(client, "key") == []
+
+
+def test_transport_error_on_window_read_reconnects_and_still_resets(monkeypatch):
+    """The raw per-window queries are reads too, so a blip there must not cost
+    the whole window-reset phase."""
+    expired = (datetime.utcnow() - timedelta(minutes=5)).isoformat() + "Z"
+    key_rows = [{"token": "sk-expired", "budget_limits": [{"budget_duration": "1d", "reset_at": expired}]}]
+    job, prisma_client, _ = _make_reset_budget_windows_job(monkeypatch, key_rows=key_rows, team_rows=[])
+    reconnect_reasons: List[str] = []
+    good_query_raw = prisma_client.db.query_raw
+
+    async def failing_once_query_raw(query: str, *args, **kwargs):
+        if '"LiteLLM_VerificationToken"' in query and not reconnect_reasons:
+            raise httpx.ConnectError("All connection attempts failed")
+        return await good_query_raw(query, *args, **kwargs)
+
+    async def record_reconnect(*, reason, timeout_seconds=None, lock_timeout_seconds=None) -> bool:
+        reconnect_reasons.append(reason)
+        return True
+
+    prisma_client.db.query_raw = AsyncMock(side_effect=failing_once_query_raw)
+    prisma_client.attempt_db_reconnect = record_reconnect
+
+    asyncio.run(job.reset_budget_windows())
+
+    assert reconnect_reasons == ["reset_budget_read_key_windows_failure"]
+    prisma_client.db.litellm_verificationtoken.update.assert_awaited_once()
+
+
+def test_connect_error_on_window_write_reconnects_and_writes(monkeypatch):
+    expired = (datetime.utcnow() - timedelta(minutes=5)).isoformat() + "Z"
+    team_rows = [{"team_id": "team-expired", "budget_limits": [{"budget_duration": "1d", "reset_at": expired}]}]
+    job, prisma_client, _ = _make_reset_budget_windows_job(monkeypatch, key_rows=[], team_rows=team_rows)
+    reconnect_reasons: List[str] = []
+
+    async def failing_once_update(**kwargs) -> None:
+        if not reconnect_reasons:
+            raise httpx.ConnectError("All connection attempts failed")
+
+    async def record_reconnect(*, reason, timeout_seconds=None, lock_timeout_seconds=None) -> bool:
+        reconnect_reasons.append(reason)
+        return True
+
+    prisma_client.db.litellm_teamtable.update = AsyncMock(side_effect=failing_once_update)
+    prisma_client.attempt_db_reconnect = record_reconnect
+
+    asyncio.run(job.reset_budget_windows())
+
+    assert reconnect_reasons == ["reset_budget_write_team_windows_failure"]
+    assert prisma_client.db.litellm_teamtable.update.await_count == 2
