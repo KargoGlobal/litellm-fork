@@ -315,10 +315,14 @@ def _normalize_a2a_jsonrpc_response(
     The a2a SDK may omit ``id`` on error payloads even when the upstream agent
     returned it. Backfill from the outbound request id so LiteLLM can surface the
     agent error instead of failing Pydantic validation.
+
+    JSON-RPC 2.0 requires the response id to equal the request id, so a string or
+    integer request id is carried over as-is. Anything else is stringified, which
+    is the only representation the response model accepts.
     """
     normalized: Final = dict(response_dict)
     if normalized.get("id") is None and request_id is not None:
-        normalized["id"] = str(request_id)
+        normalized["id"] = request_id if isinstance(request_id, (str, int)) else str(request_id)
     return normalized
 
 
@@ -331,7 +335,7 @@ class LiteLLMSendMessageResponse(LiteLLMPydanticObjectBase):
     """
 
     # A2A response fields
-    id: str
+    id: str | int
     jsonrpc: str = "2.0"
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
