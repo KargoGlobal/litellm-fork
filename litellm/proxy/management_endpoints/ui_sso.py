@@ -246,6 +246,7 @@ def _team_detail_db(repo: "_HasTeamDetailTable") -> "_PrismaTableActions[_TeamDe
 
 
 _MODEL_ALIASES_ADAPTER: Final = TypeAdapter(dict[str, str])
+_SSO_TOKEN_CLAIMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
 def _decode_model_aliases(value: object) -> object:
@@ -1003,30 +1004,24 @@ def process_sso_jwt_access_token(
     return None
 
 
+def _decode_sso_token_claims(token: str | None) -> Mapping[str, object]:
+    if not token:
+        return MappingProxyType({})
+    try:
+        return MappingProxyType(
+            _SSO_TOKEN_CLAIMS_ADAPTER.validate_python(jwt.decode(token, options={"verify_signature": False}))
+        )
+    except (jwt.exceptions.InvalidTokenError, ValidationError):
+        verbose_proxy_logger.debug("SSO token is not a decodable JWT, skipping token claims")
+        return MappingProxyType({})
+
+
 def _merge_sso_token_claims(
     userinfo: Mapping[str, object],
     id_token: str | None,
     access_token: str | None,
 ) -> Mapping[str, object]:
-    id_token_claims: Mapping[str, object] = MappingProxyType({})  # rebind-ok: preserve valid claims from each token
-    if id_token:
-        try:
-            id_token_claims = TypeAdapter(Mapping[str, object]).validate_python(
-                jwt.decode(id_token, options={"verify_signature": False})  # mutable-ok: PyJWT adds decode defaults
-            )  # rebind-ok: preserve valid claims from each token
-        except (jwt.exceptions.InvalidTokenError, ValidationError):
-            verbose_proxy_logger.debug("SSO id_token is not a decodable JWT, skipping token claims")
-
-    access_token_claims: Mapping[str, object] = MappingProxyType({})  # rebind-ok: preserve valid claims from each token
-    if access_token:
-        try:
-            access_token_claims = TypeAdapter(Mapping[str, object]).validate_python(
-                jwt.decode(access_token, options={"verify_signature": False})  # mutable-ok: PyJWT adds decode defaults
-            )  # rebind-ok: preserve valid claims from each token
-        except (jwt.exceptions.InvalidTokenError, ValidationError):
-            verbose_proxy_logger.debug("SSO access_token is not a decodable JWT, skipping token claims")
-
-    sources: Final = (userinfo, id_token_claims, access_token_claims)
+    sources: Final = (userinfo, _decode_sso_token_claims(id_token), _decode_sso_token_claims(access_token))
     claim_names: Final = frozenset(key for source in sources for key in source)
     return MappingProxyType(
         {key: next((source[key] for source in sources if source.get(key) is not None), None) for key in claim_names}
@@ -1566,31 +1561,33 @@ async def get_generic_sso_response(
     role_mappings: Final = await _setup_role_mappings()
     team_mappings: Final = await _setup_team_mappings()
     generic_include_token_claims: Final = os.getenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "false").lower() == "true"
-    pkce_configured: Final = os.getenv("GENERIC_CLIENT_USE_PKCE", "false").lower() == "true"
 
-    def response_convertor(response: Mapping[str, object], client: object):
+    def response_convertor(response: Mapping[str, object], httpx_session: object):
         nonlocal received_response  # return for user debugging
-        response_mapping: Final = response
-        id_token_value: Final = response_mapping.get("id_token") if pkce_configured else generic_sso.id_token
-        access_token_value: Final = (
-            response_mapping.get("access_token") if pkce_configured else generic_sso.access_token
+        response_id_token: Final = response.get("id_token")
+        response_access_token: Final = response.get("access_token")
+        id_token: Final = (
+            response_id_token if isinstance(response_id_token, str) and response_id_token else generic_sso.id_token
         )
-        id_token: Final = id_token_value if isinstance(id_token_value, str) else generic_sso.id_token
-        access_token: Final = access_token_value if isinstance(access_token_value, str) else generic_sso.access_token
-        converted_response: Final = (
+        access_token: Final = (
+            response_access_token
+            if isinstance(response_access_token, str) and response_access_token
+            else generic_sso.access_token
+        )
+        claims: Final = (
             _merge_sso_token_claims(
-                userinfo=response_mapping,
+                userinfo=response,
                 id_token=id_token,
                 access_token=access_token,
             )
             if generic_include_token_claims
-            else response_mapping
+            else response
         )
         received_response = {  # mutable-ok: preserve the existing dict return contract
-            key: value for key, value in converted_response.items() if key not in _OAUTH_TOKEN_FIELDS
+            key: value for key, value in claims.items() if key not in _OAUTH_TOKEN_FIELDS
         }
         return generic_response_convertor(
-            response=converted_response,
+            response=claims,
             jwt_handler=jwt_handler,
             sso_jwt_handler=sso_jwt_handler,
             role_mappings=role_mappings,

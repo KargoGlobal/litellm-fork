@@ -1622,7 +1622,7 @@ async def test_get_generic_sso_response_includes_token_claims_when_enabled(monke
     userinfo = {
         "sub": "subject-only",
         "groups": ["admins"],
-        "access_token": "userinfo-access-token",
+        "access_token": "",
     }
     access_token = pyjwt.encode(
         {
@@ -1695,7 +1695,7 @@ async def test_get_generic_sso_response_does_not_include_token_claims_when_disab
     mock_sso_jwt_handler.get_all_jwt_team_ids.return_value = ["team-from-userinfo"]
     mock_sso_jwt_handler.get_team_ids_from_jwt.return_value = []
     access_token = pyjwt.encode({"upn": "token-user@example.com"}, "test-secret", algorithm="HS256")
-    userinfo = {"sub": "subject-only", "groups": ["admins"], "access_token": "userinfo-access-token"}
+    userinfo = {"sub": "subject-only", "groups": ["admins"], "access_token": ""}
     mock_sso_instance = MagicMock()
     mock_sso_instance.access_token = access_token
     mock_sso_instance.id_token = None
